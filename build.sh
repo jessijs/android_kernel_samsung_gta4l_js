@@ -22,8 +22,8 @@ echo "[clang --version]:"
 clang --version
 
 # Export variables
-export KBUILD_BUILD_USER="aryan"
-export KBUILD_BUILD_HOST="curiousnom"
+export KBUILD_BUILD_USER="jessijs"
+export KBUILD_BUILD_HOST="bloodreaper"
 export KBUILD_LAST_COMMIT=${GIT_COMMIT_ID}
 
 echo "Cleaning..."
@@ -41,8 +41,18 @@ fi
     # ------------- Building for gta4l ---------------
     echo "Clearing [out/] and building for gta4l....."
 
+    # 1. Configura as opções do kernel
     make $MAKE_ARGS gta4l_defconfig
 
+    # --- ROTA 3: SPOOF COM VERSÃO EXATA DA SAMSUNG ---
+    echo "Aplicando injeção da versão exata no código fonte do kernel..."
+    
+    # Substitui a macro UTS_RELEASE pela string exata pedida, sem emojis ou nomes extras
+    sed -i 's/UTS_RELEASE/"5.10.237-android12-8-00021-g6f2f96be86b9-abT500XXS8CXG3"/g' init/version.c
+    
+    # --------------------------------------------------------
+
+    # 2. Continua a compilação pesada
     make $MAKE_ARGS -j$(nproc --all) 2> >(tee -a error.log >&2)
 
     if [ -f "out/arch/arm64/boot/Image" ]; then
@@ -64,7 +74,13 @@ fi
     # -----------------------------------------------------------------------------------
 
     cd anykernel
-    ZIP_FILENAME=Kernel_BloodReaper_gta4l_$(date +'%Y%m%d_%H%M%S')_${GIT_COMMIT_ID}.zip
+
+    # --- NOVO: Personalizando o nome no AnyKernel ---
+    echo "Personalizando o nome do Kernel..."
+    sed -i 's/kernel.string=.*/kernel.string=Linux 5.10.237-android12 gta4l by jessijs/g' anykernel.sh
+    # ------------------------------------------------
+
+    ZIP_FILENAME=gta4l_kernel_5.10.237_$(date +'%Y%m%d_%H%M%S')_${GIT_COMMIT_ID}.zip
     zip -r9 $ZIP_FILENAME ./* -x .git .gitignore out/ ./*.zip
     mv $ZIP_FILENAME ../
     cd ..
