@@ -8977,8 +8977,9 @@ static int check_btf_func(struct bpf_verifier_env *env,
 	}
 
 	if (nfuncs != env->subprog_cnt) {
-		verbose(env, "number of funcs in func_info doesn't match number of subprogs\n");
-		return -EINVAL;
+		if (check_abnormal_return(env))
+			return -EINVAL;
+		return 0;
 	}
 
 	urec_size = attr->func_info_rec_size;
