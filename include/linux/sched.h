@@ -849,6 +849,7 @@ struct task_struct {
 	randomized_struct_fields_start
 
 	void				*stack;
+	struct bpf_local_storage __rcu *bpf_storage;
 	refcount_t			usage;
 	/* Per task flags (PF_*), defined further below: */
 	unsigned int			flags;
