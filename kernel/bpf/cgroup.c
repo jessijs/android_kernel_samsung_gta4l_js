@@ -121,6 +121,11 @@ static void cgroup_bpf_release(struct work_struct *work)
 		struct list_head *progs = &cgrp->bpf.progs[type];
 		struct bpf_prog_list *pl, *pltmp;
 
+		/* Ensure we have a valid effective array pointer */
+		old_array = rcu_dereference_protected(
+				cgrp->bpf.effective[type],
+				lockdep_is_held(&cgroup_mutex));
+
 		list_for_each_entry_safe(pl, pltmp, progs, node) {
 			list_del(&pl->node);
 			if (pl->prog)
@@ -130,9 +135,13 @@ static void cgroup_bpf_release(struct work_struct *work)
 			kfree(pl);
 			static_branch_dec(&cgroup_bpf_enabled_key);
 		}
-		old_array = rcu_dereference_protected(
-				cgrp->bpf.effective[type],
-				lockdep_is_held(&cgroup_mutex));
+
+		/* Set to NULL before freeing to prevent use-after-free */
+		rcu_assign_pointer(cgrp->bpf.effective[type], NULL);
+		
+		/* Ensure the NULL assignment is visible before freeing */
+		synchronize_rcu();
+
 		bpf_prog_array_free(old_array);
 	}
 
@@ -305,6 +314,12 @@ int cgroup_bpf_inherit(struct cgroup *cgrp)
 	for (i = 0; i < NR; i++)
 		INIT_LIST_HEAD(&cgrp->bpf.progs[i]);
 
+	/* Initialize effective arrays to NULL to prevent accessing
+	 * uninitialized pointers during early setup
+	 */
+	for (i = 0; i < NR; i++)
+		RCU_INIT_POINTER(cgrp->bpf.effective[i], NULL);
+
 	INIT_LIST_HEAD(&cgrp->bpf.storages);
 
 	for (i = 0; i < NR; i++)
@@ -350,6 +365,11 @@ static int update_effective_progs(struct cgroup *cgrp,
 		struct cgroup *desc = container_of(css, struct cgroup, self);
 
 		if (percpu_ref_is_zero(&desc->bpf.refcnt)) {
+			/* For dead cgroups, ensure effective array is NULL */
+			if (unlikely(rcu_access_pointer(desc->bpf.effective[type]) &&
+				     !desc->bpf.inactive)) {
+				rcu_assign_pointer(desc->bpf.effective[type], NULL);
+			}
 			if (unlikely(desc->bpf.inactive)) {
 				bpf_prog_array_free(desc->bpf.inactive);
 				desc->bpf.inactive = NULL;
@@ -1043,6 +1063,7 @@ int __cgroup_bpf_run_filter_skb(struct sock *sk,
 	unsigned int offset = skb->data - skb_network_header(skb);
 	struct sock *save_sk;
 	void *saved_data_end;
+	struct bpf_prog_array *prog_array;
 	struct cgroup *cgrp;
 	int ret;
 
@@ -1052,7 +1073,22 @@ int __cgroup_bpf_run_filter_skb(struct sock *sk,
 	if (sk->sk_family != AF_INET && sk->sk_family != AF_INET6)
 		return 0;
 
-	cgrp = sock_cgroup_ptr(&sk->sk_cgrp_data);
+	/* Get cgroup pointer - it should never be NULL for a valid socket */
+ 	cgrp = sock_cgroup_ptr(&sk->sk_cgrp_data);
+	if (unlikely(!cgrp))
+		return 0;
+
+	/* Check if the effective prog array exists before accessing it.
+	 * This prevents null pointer dereference during cgroup initialization
+	 * or teardown when the prog array may not be set up yet.
+	 */
+	rcu_read_lock();
+	prog_array = rcu_dereference(cgrp->bpf.effective[type]);
+	if (unlikely(!prog_array)) {
+		rcu_read_unlock();
+		return 0;
+	}
+
 	save_sk = skb->sk;
 	skb->sk = sk;
 	__skb_push(skb, offset);
@@ -1060,14 +1096,17 @@ int __cgroup_bpf_run_filter_skb(struct sock *sk,
 	/* compute pointers for the bpf prog */
 	bpf_compute_and_save_data_end(skb, &saved_data_end);
 
+	/* Use the validated prog_array instead of accessing cgrp->bpf.effective directly */
 	if (type == BPF_CGROUP_INET_EGRESS) {
 		ret = BPF_PROG_CGROUP_INET_EGRESS_RUN_ARRAY(
-			cgrp->bpf.effective[type], skb, __bpf_prog_run_save_cb);
+			prog_array, skb, __bpf_prog_run_save_cb);
 	} else {
-		ret = BPF_PROG_RUN_ARRAY(cgrp->bpf.effective[type], skb,
+		ret = BPF_PROG_RUN_ARRAY(prog_array, skb,
 					  __bpf_prog_run_save_cb);
 		ret = (ret == 1 ? 0 : -EPERM);
 	}
+	
+	rcu_read_unlock();
 	bpf_restore_data_end(skb, saved_data_end);
 	__skb_pull(skb, offset);
 	skb->sk = save_sk;
@@ -1092,10 +1131,23 @@ EXPORT_SYMBOL(__cgroup_bpf_run_filter_skb);
 int __cgroup_bpf_run_filter_sk(struct sock *sk,
 			       enum bpf_attach_type type)
 {
-	struct cgroup *cgrp = sock_cgroup_ptr(&sk->sk_cgrp_data);
+	struct bpf_prog_array *prog_array;
+	struct cgroup *cgrp;
 	int ret;
 
-	ret = BPF_PROG_RUN_ARRAY(cgrp->bpf.effective[type], sk, BPF_PROG_RUN);
+	cgrp = sock_cgroup_ptr(&sk->sk_cgrp_data);
+	if (unlikely(!cgrp))
+		return 0;
+
+	rcu_read_lock();
+	prog_array = rcu_dereference(cgrp->bpf.effective[type]);
+	if (unlikely(!prog_array)) {
+		rcu_read_unlock();
+		return 0;
+	}
+
+	ret = BPF_PROG_RUN_ARRAY(prog_array, sk, BPF_PROG_RUN);
+	rcu_read_unlock();
 	return ret == 1 ? 0 : -EPERM;
 }
 EXPORT_SYMBOL(__cgroup_bpf_run_filter_sk);
@@ -1124,6 +1176,7 @@ int __cgroup_bpf_run_filter_sock_addr(struct sock *sk,
 		.t_ctx = t_ctx,
 	};
 	struct sockaddr_storage unspec;
+	struct bpf_prog_array *prog_array;
 	struct cgroup *cgrp;
 	int ret;
 
@@ -1139,7 +1192,18 @@ int __cgroup_bpf_run_filter_sock_addr(struct sock *sk,
 	}
 
 	cgrp = sock_cgroup_ptr(&sk->sk_cgrp_data);
-	ret = BPF_PROG_RUN_ARRAY(cgrp->bpf.effective[type], &ctx, BPF_PROG_RUN);
+	if (unlikely(!cgrp))
+		return 0;
+
+	rcu_read_lock();
+	prog_array = rcu_dereference(cgrp->bpf.effective[type]);
+	if (unlikely(!prog_array)) {
+		rcu_read_unlock();
+		return 0;
+	}
+ 
+	ret = BPF_PROG_RUN_ARRAY(prog_array, &ctx, BPF_PROG_RUN);
+	rcu_read_unlock();
 
 	return ret == 1 ? 0 : -EPERM;
 }
@@ -1165,11 +1229,24 @@ int __cgroup_bpf_run_filter_sock_ops(struct sock *sk,
 				     struct bpf_sock_ops_kern *sock_ops,
 				     enum bpf_attach_type type)
 {
-	struct cgroup *cgrp = sock_cgroup_ptr(&sk->sk_cgrp_data);
+	struct bpf_prog_array *prog_array;
+	struct cgroup *cgrp;
 	int ret;
 
-	ret = BPF_PROG_RUN_ARRAY(cgrp->bpf.effective[type], sock_ops,
-				 BPF_PROG_RUN);
+	cgrp = sock_cgroup_ptr(&sk->sk_cgrp_data);
+	if (unlikely(!cgrp))
+		return 0;
+
+	rcu_read_lock();
+	prog_array = rcu_dereference(cgrp->bpf.effective[type]);
+	if (unlikely(!prog_array)) {
+		rcu_read_unlock();
+		return 0;
+	}
+
+	ret = BPF_PROG_RUN_ARRAY(prog_array, sock_ops,
+ 				 BPF_PROG_RUN);
+	rcu_read_unlock();
 	return ret == 1 ? 0 : -EPERM;
 }
 EXPORT_SYMBOL(__cgroup_bpf_run_filter_sock_ops);
@@ -1757,7 +1834,7 @@ static u32 sysctl_convert_ctx_access(enum bpf_access_type type,
 		*insn++ = BPF_LDX_MEM(
 			BPF_SIZE(si->code), si->dst_reg, si->src_reg,
 			bpf_target_off(struct bpf_sysctl_kern, write,
-				       sizeof_field(struct bpf_sysctl_kern,
+				       FIELD_SIZEOF(struct bpf_sysctl_kern,
 						    write),
 				       target_size));
 		break;
@@ -1855,7 +1932,7 @@ static bool cg_sockopt_is_valid_access(int off, int size,
 			return prog->expected_attach_type ==
 				BPF_CGROUP_GETSOCKOPT;
 		case offsetof(struct bpf_sockopt, optname):
-			fallthrough;
+			/* fallthrough */
 		case offsetof(struct bpf_sockopt, level):
 			if (size != size_default)
 				return false;

@@ -221,6 +221,7 @@ static unsigned long *alloc_thread_stack_node(struct task_struct *tsk, int node)
 
 		tsk->stack_vm_area = s;
 		tsk->stack = s->addr;
+	tsk->bpf_storage = NULL;
 		return s->addr;
 	}
 
@@ -238,6 +239,7 @@ static unsigned long *alloc_thread_stack_node(struct task_struct *tsk, int node)
 	if (stack) {
 		tsk->stack_vm_area = find_vm_area(stack);
 		tsk->stack = stack;
+	tsk->bpf_storage = NULL;
 	}
 	return stack;
 #else
@@ -246,6 +248,7 @@ static unsigned long *alloc_thread_stack_node(struct task_struct *tsk, int node)
 
 	if (likely(page)) {
 		tsk->stack = page_address(page);
+	tsk->bpf_storage = NULL;
 		return tsk->stack;
 	}
 	return NULL;
@@ -282,6 +285,7 @@ static unsigned long *alloc_thread_stack_node(struct task_struct *tsk,
 	unsigned long *stack;
 	stack = kmem_cache_alloc_node(thread_stack_cache, THREADINFO_GFP, node);
 	tsk->stack = stack;
+	tsk->bpf_storage = NULL;
 	return stack;
 }
 
@@ -388,6 +392,7 @@ static void release_task_stack(struct task_struct *tsk)
 	account_kernel_stack(tsk, -1);
 	free_thread_stack(tsk);
 	tsk->stack = NULL;
+	tsk->bpf_storage = NULL;
 #ifdef CONFIG_VMAP_STACK
 	tsk->stack_vm_area = NULL;
 #endif
@@ -837,6 +842,7 @@ static struct task_struct *dup_task_struct(struct task_struct *orig, int node)
 	 * functions again.
 	 */
 	tsk->stack = stack;
+	tsk->bpf_storage = NULL;
 #ifdef CONFIG_VMAP_STACK
 	tsk->stack_vm_area = stack_vm_area;
 #endif
