@@ -23,7 +23,7 @@ clang --version
 
 # Export variables
 export KBUILD_BUILD_USER="jessijs"
-export KBUILD_BUILD_HOST="bloodreaper"
+export KBUILD_BUILD_HOST="jessi"
 export KBUILD_LAST_COMMIT=${GIT_COMMIT_ID}
 
 echo "Cleaning..."
