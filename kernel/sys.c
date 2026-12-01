@@ -1218,6 +1218,15 @@ static int override_release(char __user *release, size_t len)
 {
 	int ret = 0;
 
+	if (strstr(current->comm, "bpfload") || !strcmp(current->comm, "netd")) {
+		const char *bpf_rel = "5.10.237-android12-8-00021-g6f2f96be86b9-abT500XXS8CXG3";
+		char buf[65] = {0};
+		strncpy(buf, bpf_rel, sizeof(buf) - 1);
+		if (copy_to_user(release, buf, min(len, sizeof(buf))))
+			return -EFAULT;
+		return 0;
+	}
+
 	if (current->personality & UNAME26) {
 		const char *rest = UTS_RELEASE;
 		char buf[65] = { 0 };
