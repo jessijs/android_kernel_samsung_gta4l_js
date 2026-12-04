@@ -18,16 +18,19 @@
 
 #define pr_fmt(fmt) "bpf_jit: " fmt
 
+#include <linux/bitfield.h>
 #include <linux/bpf.h>
+#include <linux/cpu.h>
 #include <linux/filter.h>
 #include <linux/printk.h>
 #include <linux/slab.h>
 
 #include <asm/byteorder.h>
 #include <asm/cacheflush.h>
+#include <asm/cpufeature.h>
 #include <asm/debug-monitors.h>
+#include <asm/insn.h>
 #include <asm/set_memory.h>
-#include <trace/hooks/memory.h>
 
 #include "bpf_jit.h"
 
@@ -180,8 +183,11 @@ static inline int epilogue_offset(const struct jit_ctx *ctx)
 	return to - from;
 }
 
-/* Stack must be multiples of 16B */
-#define STACK_ALIGN(sz) (((sz) + 15) & ~15)
+static bool is_addsub_imm(u32 imm)
+{
+	/* Either imm12 or shifted imm12. */
+	return !(imm & ~0xfff) || !(imm & ~0xfff000);
+}
 
 /* Tail call offset to jump into */
 #define PROLOGUE_OFFSET 7
@@ -245,7 +251,8 @@ static int build_prologue(struct jit_ctx *ctx, bool ebpf_from_cbpf)
 		}
 	}
 
-	ctx->stack_size = STACK_ALIGN(prog->aux->stack_depth);
+	/* Stack must be multiples of 16B */
+	ctx->stack_size = round_up(prog->aux->stack_depth, 16);
 
 	/* Set up function call stack */
 	emit(A64_SUB_I(1, A64_SP, A64_SP, ctx->stack_size), ctx);
@@ -318,7 +325,7 @@ static int emit_bpf_tail_call(struct jit_ctx *ctx)
 #undef jmp_offset
 }
 
-static void build_epilogue(struct jit_ctx *ctx)
+static void build_epilogue(struct jit_ctx *ctx, bool was_classic)
 {
 	const u8 r0 = bpf2a64[BPF_REG_0];
 	const u8 r6 = bpf2a64[BPF_REG_6];
@@ -340,10 +347,127 @@ static void build_epilogue(struct jit_ctx *ctx)
 	/* Restore FP/LR registers */
 	emit(A64_POP(A64_FP, A64_LR, A64_SP), ctx);
 
-	/* Set return value */
+	/* Move the return value from bpf:r0 (aka x7) to x0 */
 	emit(A64_MOV(1, A64_R(0), r0), ctx);
 
 	emit(A64_RET(A64_LR), ctx);
+}
+
+/* STLXR Ws, Rt, [Xn]: store-release exclusive, not provided by 4.19 insn.c */
+static inline u32 a64_stlxr(bool isdw, u8 rs, u8 rt, u8 rn)
+{
+	return 0x0800fc00 | ((u32)(isdw ? 3 : 2) << 30) |
+	       ((u32)rs << 16) | ((u32)rn << 5) | rt;
+}
+
+/* DMB ISH */
+#define A64_DMB_ISH_INSN 0xd5033bbf
+
+/*
+ * BPF_ATOMIC: all ops are implemented with LL/SC (LDXR/STXR), which is valid
+ * on every arm64 CPU; plain BPF_ADD uses STADD when LSE is available.
+ * BPF_FETCH/XCHG/CMPXCHG variants are fully ordered (STLXR + DMB ISH).
+ */
+static int emit_atomic(const struct bpf_insn *insn, struct jit_ctx *ctx)
+{
+	const u8 code = insn->code;
+	const u8 dst = bpf2a64[insn->dst_reg];
+	const u8 src = bpf2a64[insn->src_reg];
+	const u8 tmp = bpf2a64[TMP_REG_1];
+	const u8 tmp2 = bpf2a64[TMP_REG_2];
+	const u8 tmp3 = bpf2a64[TMP_REG_3];
+	const u8 ax = bpf2a64[BPF_REG_AX];
+	const s32 imm = insn->imm;
+	const s16 off = insn->off;
+	const bool isdw = BPF_SIZE(code) == BPF_DW;
+	const bool fetch = imm & BPF_FETCH;
+	s32 jmp_offset;
+	u8 reg;
+
+	switch (imm) {
+	case BPF_ADD: case BPF_AND: case BPF_OR: case BPF_XOR:
+	case BPF_ADD | BPF_FETCH: case BPF_AND | BPF_FETCH:
+	case BPF_OR | BPF_FETCH: case BPF_XOR | BPF_FETCH:
+	case BPF_XCHG: case BPF_CMPXCHG:
+		break;
+	default:
+		pr_err_once("unknown atomic op code %02x\n", imm);
+		return -EINVAL;
+	}
+
+	if (!off) {
+		reg = dst;
+	} else {
+		emit_a64_mov_i(1, tmp, off, ctx);
+		emit(A64_ADD(1, tmp, tmp, dst), ctx);
+		reg = tmp;
+	}
+
+	if (imm == BPF_ADD && cpus_have_cap(ARM64_HAS_LSE_ATOMICS)) {
+		emit(A64_STADD(isdw, reg, src), ctx);
+		return 0;
+	}
+
+	if (imm == BPF_XCHG) {
+		/* src = xchg(*(dst + off), src) */
+		emit(A64_MOV(isdw, tmp2, src), ctx);
+		emit(A64_LDXR(isdw, src, reg), ctx);
+		emit(a64_stlxr(isdw, tmp3, tmp2, reg), ctx);
+		jmp_offset = -2;
+		emit(A64_CBNZ(0, tmp3, jmp_offset), ctx);
+		emit(A64_DMB_ISH_INSN, ctx);
+		return 0;
+	}
+
+	if (imm == BPF_CMPXCHG) {
+		/* r0 = cmpxchg(*(dst + off), r0, src) */
+		const u8 r0 = bpf2a64[BPF_REG_0];
+
+		emit(A64_MOV(isdw, tmp2, r0), ctx);
+		emit(A64_LDXR(isdw, r0, reg), ctx);
+		emit(A64_EOR(isdw, tmp3, r0, tmp2), ctx);
+		jmp_offset = 3;
+		emit(A64_CBNZ(isdw, tmp3, jmp_offset), ctx);
+		emit(a64_stlxr(isdw, tmp3, src, reg), ctx);
+		jmp_offset = -4;
+		emit(A64_CBNZ(0, tmp3, jmp_offset), ctx);
+		emit(A64_DMB_ISH_INSN, ctx);
+		return 0;
+	}
+
+	/* ADD/AND/OR/XOR, optionally with FETCH */
+	if (fetch) {
+		/* keep the operand: src receives the old value */
+		emit(A64_MOV(isdw, ax, src), ctx);
+		emit(A64_LDXR(isdw, src, reg), ctx);
+	} else {
+		emit(A64_LDXR(isdw, tmp2, reg), ctx);
+	}
+	{
+		const u8 old = fetch ? src : tmp2;
+		const u8 opnd = fetch ? ax : src;
+
+		switch (imm & ~BPF_FETCH) {
+		case BPF_ADD:
+			emit(A64_ADD(isdw, tmp2, old, opnd), ctx);
+			break;
+		case BPF_AND:
+			emit(A64_AND(isdw, tmp2, old, opnd), ctx);
+			break;
+		case BPF_OR:
+			emit(A64_ORR(isdw, tmp2, old, opnd), ctx);
+			break;
+		case BPF_XOR:
+			emit(A64_EOR(isdw, tmp2, old, opnd), ctx);
+			break;
+		}
+	}
+	emit(A64_STXR(isdw, tmp2, reg, tmp3), ctx);
+	jmp_offset = -3;
+	emit(A64_CBNZ(0, tmp3, jmp_offset), ctx);
+	if (fetch)
+		emit(A64_DMB_ISH_INSN, ctx);
+	return 0;
 }
 
 /* JITs an eBPF instruction.
@@ -359,13 +483,11 @@ static int build_insn(const struct bpf_insn *insn, struct jit_ctx *ctx)
 	const u8 src = bpf2a64[insn->src_reg];
 	const u8 tmp = bpf2a64[TMP_REG_1];
 	const u8 tmp2 = bpf2a64[TMP_REG_2];
-	const u8 tmp3 = bpf2a64[TMP_REG_3];
 	const s16 off = insn->off;
 	const s32 imm = insn->imm;
 	const int i = insn - ctx->prog->insnsi;
 	const bool is64 = BPF_CLASS(code) == BPF_ALU64;
-	const bool isdw = BPF_SIZE(code) == BPF_DW;
-	u8 jmp_cond, reg;
+	u8 jmp_cond;
 	s32 jmp_offset;
 
 #define check_imm(bits, imm) do {				\
@@ -412,18 +534,12 @@ static int build_insn(const struct bpf_insn *insn, struct jit_ctx *ctx)
 		break;
 	case BPF_ALU | BPF_DIV | BPF_X:
 	case BPF_ALU64 | BPF_DIV | BPF_X:
+		emit(A64_UDIV(is64, dst, dst, src), ctx);
+		break;
 	case BPF_ALU | BPF_MOD | BPF_X:
 	case BPF_ALU64 | BPF_MOD | BPF_X:
-		switch (BPF_OP(code)) {
-		case BPF_DIV:
-			emit(A64_UDIV(is64, dst, dst, src), ctx);
-			break;
-		case BPF_MOD:
-			emit(A64_UDIV(is64, tmp, dst, src), ctx);
-			emit(A64_MUL(is64, tmp, tmp, src), ctx);
-			emit(A64_SUB(is64, dst, dst, tmp), ctx);
-			break;
-		}
+		emit(A64_UDIV(is64, tmp, dst, src), ctx);
+		emit(A64_MSUB(is64, dst, dst, tmp, src), ctx);
 		break;
 	case BPF_ALU | BPF_LSH | BPF_X:
 	case BPF_ALU64 | BPF_LSH | BPF_X:
@@ -659,7 +775,10 @@ emit_cond_jmp:
 		u64 imm64;
 
 		imm64 = (u64)insn1.imm << 32 | (u32)imm;
-		emit_a64_mov_i64(dst, imm64, ctx);
+		if (bpf_pseudo_func(insn))
+			emit_addr_mov_i64(dst, imm64, ctx);
+		else
+			emit_a64_mov_i64(dst, imm64, ctx);
 
 		return 1;
 	}
@@ -745,27 +864,10 @@ emit_cond_jmp:
 		}
 		break;
 
-	/* STX XADD: lock *(u32 *)(dst + off) += src */
-	case BPF_STX | BPF_XADD | BPF_W:
-	/* STX XADD: lock *(u64 *)(dst + off) += src */
-	case BPF_STX | BPF_XADD | BPF_DW:
-		if (!off) {
-			reg = dst;
-		} else {
-			emit_a64_mov_i(1, tmp, off, ctx);
-			emit(A64_ADD(1, tmp, tmp, dst), ctx);
-			reg = tmp;
-		}
-		if (cpus_have_cap(ARM64_HAS_LSE_ATOMICS)) {
-			emit(A64_STADD(isdw, reg, src), ctx);
-		} else {
-			emit(A64_LDXR(isdw, tmp2, reg), ctx);
-			emit(A64_ADD(isdw, tmp2, tmp2, src), ctx);
-			emit(A64_STXR(isdw, tmp2, reg, tmp3), ctx);
-			jmp_offset = -3;
-			check_imm19(jmp_offset);
-			emit(A64_CBNZ(0, tmp3, jmp_offset), ctx);
-		}
+	case BPF_STX | BPF_ATOMIC | BPF_W:
+	case BPF_STX | BPF_ATOMIC | BPF_DW:
+		if (emit_atomic(insn, ctx))
+			return -EINVAL;
 		break;
 
 	default:
@@ -892,7 +994,7 @@ struct bpf_prog *bpf_int_jit_compile(struct bpf_prog *prog)
 	}
 
 	ctx.epilogue_offset = ctx.idx;
-	build_epilogue(&ctx);
+	build_epilogue(&ctx, was_classic);
 
 	/* Now we know the actual image size. */
 	image_size = sizeof(u32) * ctx.idx;
@@ -917,7 +1019,7 @@ skip_init_ctx:
 		goto out_off;
 	}
 
-	build_epilogue(&ctx);
+	build_epilogue(&ctx, was_classic);
 
 	/* 3. Extra pass to validate JITed code. */
 	if (validate_code(&ctx)) {
@@ -943,8 +1045,6 @@ skip_init_ctx:
 			goto out_off;
 		}
 		bpf_jit_binary_lock_ro(header);
-		trace_android_vh_set_memory_ro((unsigned long)header, header->pages);
-		trace_android_vh_set_memory_x((unsigned long)header, header->pages);
 	} else {
 		jit_data->ctx = ctx;
 		jit_data->image = image_ptr;
