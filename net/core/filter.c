@@ -2106,7 +2106,7 @@ static inline int __bpf_rx_skb(struct net_device *dev, struct sk_buff *skb)
 static inline int __bpf_rx_skb_no_mac(struct net_device *dev,
 				      struct sk_buff *skb)
 {
-	int ret = ____dev_forward_skb(dev, skb, false);
+	int ret = ____dev_forward_skb_mtu(dev, skb, false);
 
 	if (likely(!ret)) {
 		skb->dev = dev;
@@ -5012,7 +5012,7 @@ static int _bpf_setsockopt(struct sock *sk, int level, int optname,
 				if (val <= 0 || tp->data_segs_out > tp->syn_data)
 					ret = -EINVAL;
 				else
-					tcp_snd_cwnd_set(tp, val);
+					tp->snd_cwnd = val;
 				break;
 			case TCP_BPF_SNDCWND_CLAMP:
 				if (val <= 0) {
@@ -11035,7 +11035,9 @@ const struct bpf_func_proto bpf_skc_to_udp6_sock_proto = {
 
 BPF_CALL_1(bpf_sock_from_file, struct file *, file)
 {
-	return (unsigned long)sock_from_file(file);
+	int err;
+
+	return (unsigned long)sock_from_file(file, &err);
 }
 
 BTF_ID_LIST(bpf_sock_from_file_btf_ids)
