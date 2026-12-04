@@ -3802,11 +3802,15 @@ int dev_forward_skb(struct net_device *dev, struct sk_buff *skb);
 bool is_skb_forwardable(const struct net_device *dev,
 			const struct sk_buff *skb);
 
-static __always_inline int ____dev_forward_skb(struct net_device *dev,
-					       struct sk_buff *skb)
+int dev_forward_skb_nomtu(struct net_device *dev, struct sk_buff *skb);
+
+static __always_inline int ____dev_forward_skb_mtu(struct net_device *dev,
+						   struct sk_buff *skb,
+						   const bool check_mtu)
 {
 	if (skb_orphan_frags(skb, GFP_ATOMIC) ||
-	    unlikely(!is_skb_forwardable(dev, skb))) {
+	    unlikely(check_mtu ? !is_skb_forwardable(dev, skb) :
+				 !(dev->flags & IFF_UP))) {
 		atomic_long_inc(&dev->rx_dropped);
 		kfree_skb(skb);
 		return NET_RX_DROP;
@@ -3815,6 +3819,12 @@ static __always_inline int ____dev_forward_skb(struct net_device *dev,
 	skb_scrub_packet(skb, !net_eq(dev_net(dev), dev_net(skb->dev)));
 	skb->priority = 0;
 	return 0;
+}
+
+static __always_inline int ____dev_forward_skb(struct net_device *dev,
+					       struct sk_buff *skb)
+{
+	return ____dev_forward_skb_mtu(dev, skb, true);
 }
 
 void dev_queue_xmit_nit(struct sk_buff *skb, struct net_device *dev);

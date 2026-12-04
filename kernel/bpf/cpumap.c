@@ -816,3 +816,9 @@ static int __init cpu_map_init(void)
 }
 
 subsys_initcall(cpu_map_init);
+
+bool cpu_map_prog_allowed(struct bpf_map *map)
+{
+	return map->map_type == BPF_MAP_TYPE_CPUMAP &&
+	       map->value_size != offsetofend(struct bpf_cpumap_val, qsize);
+}

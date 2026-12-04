@@ -1648,6 +1648,8 @@ struct bpf_cpu_map_entry;
 void __dev_flush(void);
 int dev_xdp_enqueue(struct net_device *dev, struct xdp_frame *xdpf,
 		    struct net_device *dev_rx);
+bool dev_map_can_have_prog(struct bpf_map *map);
+bool cpu_map_prog_allowed(struct bpf_map *map);
 int dev_map_enqueue(struct bpf_dtab_netdev *dst, struct xdp_frame *xdpf,
 		    struct net_device *dev_rx);
 int dev_map_enqueue_multi(struct xdp_frame *xdpf, struct net_device *dev_rx,
