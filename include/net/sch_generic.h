@@ -605,6 +605,17 @@ static inline bool skb_is_tc_redirected(const struct sk_buff *skb)
 #endif
 }
 
+/* v5.6+ name, used by the generic XDP to cpumap redirect path */
+static inline void skb_set_redirected(struct sk_buff *skb, bool from_ingress)
+{
+#ifdef CONFIG_NET_CLS_ACT
+	skb->tc_redirected = 1;
+	skb->tc_from_ingress = from_ingress;
+	if (skb->tc_from_ingress)
+		skb->tstamp = 0;
+#endif
+}
+
 static inline bool skb_at_tc_ingress(const struct sk_buff *skb)
 {
 #ifdef CONFIG_NET_CLS_ACT

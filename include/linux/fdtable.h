@@ -105,6 +105,11 @@ static inline struct file *fcheck_files(struct files_struct *files, unsigned int
 
 struct task_struct;
 
+struct file *task_lookup_fd_rcu(struct task_struct *task, unsigned int fd);
+struct file *task_lookup_next_fd_rcu(struct task_struct *task, unsigned int *fd);
+
+struct task_struct;
+
 struct files_struct *get_files_struct(struct task_struct *);
 void put_files_struct(struct files_struct *fs);
 void reset_files_struct(struct files_struct *);
@@ -124,6 +129,13 @@ extern void __fd_install(struct files_struct *files,
 		      unsigned int fd, struct file *file);
 extern int __close_fd(struct files_struct *files,
 		      unsigned int fd);
+
+/* v5.11 name for closing a descriptor of the current task */
+static inline int close_fd(unsigned int fd)
+{
+	return __close_fd(current->files, fd);
+}
+
 extern int __close_range(unsigned int fd, unsigned int max_fd, unsigned int flags);
 
 extern struct kmem_cache *files_cachep;

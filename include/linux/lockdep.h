@@ -434,6 +434,18 @@ static inline void lockdep_on(void)
 struct lock_class_key { };
 
 /*
+ * Dynamic lock class keys (lockdep_register_key()) are not supported by this
+ * lockdep implementation; with lockdep disabled they are no-ops anyway.
+ */
+static inline void lockdep_register_key(struct lock_class_key *key)
+{
+}
+
+static inline void lockdep_unregister_key(struct lock_class_key *key)
+{
+}
+
+/*
  * The lockdep_map takes no space if lockdep is disabled:
  */
 struct lockdep_map { };

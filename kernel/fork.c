@@ -95,6 +95,7 @@
 #include <linux/thread_info.h>
 #include <linux/cpufreq_times.h>
 #include <linux/scs.h>
+#include <linux/bpf.h>
 
 #include <linux/pgtable.h>
 #include <asm/pgalloc.h>
@@ -425,6 +426,7 @@ void free_task(struct task_struct *tsk)
 	arch_release_task_struct(tsk);
 	if (tsk->flags & PF_KTHREAD)
 		free_kthread_struct(tsk);
+	bpf_task_storage_free(tsk);
 	free_task_struct(tsk);
 }
 EXPORT_SYMBOL(free_task);
@@ -842,6 +844,14 @@ static struct task_struct *dup_task_struct(struct task_struct *orig, int node)
 #endif
 #ifdef CONFIG_THREAD_INFO_IN_TASK
 	atomic_set(&tsk->stack_refcount, 1);
+#endif
+#ifdef CONFIG_BPF_SYSCALL
+	/*
+	 * Never inherit the parent's BPF task storage or run context: clear
+	 * them before any copy_process() error path can reach free_task().
+	 */
+	RCU_INIT_POINTER(tsk->bpf_storage, NULL);
+	tsk->bpf_ctx = NULL;
 #endif
 
 	if (err)
@@ -1720,6 +1730,21 @@ const struct file_operations pidfd_fops = {
 	.show_fdinfo = pidfd_show_fdinfo,
 #endif
 };
+
+/**
+ * pidfd_pid() - get a pid from a pidfd file
+ * @file: file to get the pid from
+ *
+ * Return: the struct pid referenced by @file if it is a pidfd,
+ *         ERR_PTR(-EBADF) otherwise. No reference is taken.
+ */
+struct pid *pidfd_pid(const struct file *file)
+{
+	if (file->f_op == &pidfd_fops)
+		return file->private_data;
+
+	return ERR_PTR(-EBADF);
+}
 
 static void copy_oom_score_adj(u64 clone_flags, struct task_struct *tsk)
 {
