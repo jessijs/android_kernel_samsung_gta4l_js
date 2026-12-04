@@ -95,6 +95,7 @@
 #include <linux/thread_info.h>
 #include <linux/cpufreq_times.h>
 #include <linux/scs.h>
+#include <linux/bpf.h>
 
 #include <linux/pgtable.h>
 #include <asm/pgalloc.h>
@@ -221,7 +222,6 @@ static unsigned long *alloc_thread_stack_node(struct task_struct *tsk, int node)
 
 		tsk->stack_vm_area = s;
 		tsk->stack = s->addr;
-	tsk->bpf_storage = NULL;
 		return s->addr;
 	}
 
@@ -239,7 +239,6 @@ static unsigned long *alloc_thread_stack_node(struct task_struct *tsk, int node)
 	if (stack) {
 		tsk->stack_vm_area = find_vm_area(stack);
 		tsk->stack = stack;
-	tsk->bpf_storage = NULL;
 	}
 	return stack;
 #else
@@ -248,7 +247,6 @@ static unsigned long *alloc_thread_stack_node(struct task_struct *tsk, int node)
 
 	if (likely(page)) {
 		tsk->stack = page_address(page);
-	tsk->bpf_storage = NULL;
 		return tsk->stack;
 	}
 	return NULL;
@@ -285,7 +283,6 @@ static unsigned long *alloc_thread_stack_node(struct task_struct *tsk,
 	unsigned long *stack;
 	stack = kmem_cache_alloc_node(thread_stack_cache, THREADINFO_GFP, node);
 	tsk->stack = stack;
-	tsk->bpf_storage = NULL;
 	return stack;
 }
 
@@ -392,7 +389,6 @@ static void release_task_stack(struct task_struct *tsk)
 	account_kernel_stack(tsk, -1);
 	free_thread_stack(tsk);
 	tsk->stack = NULL;
-	tsk->bpf_storage = NULL;
 #ifdef CONFIG_VMAP_STACK
 	tsk->stack_vm_area = NULL;
 #endif
@@ -430,6 +426,7 @@ void free_task(struct task_struct *tsk)
 	arch_release_task_struct(tsk);
 	if (tsk->flags & PF_KTHREAD)
 		free_kthread_struct(tsk);
+	bpf_task_storage_free(tsk);
 	free_task_struct(tsk);
 }
 EXPORT_SYMBOL(free_task);
@@ -842,12 +839,19 @@ static struct task_struct *dup_task_struct(struct task_struct *orig, int node)
 	 * functions again.
 	 */
 	tsk->stack = stack;
-	tsk->bpf_storage = NULL;
 #ifdef CONFIG_VMAP_STACK
 	tsk->stack_vm_area = stack_vm_area;
 #endif
 #ifdef CONFIG_THREAD_INFO_IN_TASK
 	atomic_set(&tsk->stack_refcount, 1);
+#endif
+#ifdef CONFIG_BPF_SYSCALL
+	/*
+	 * Never inherit the parent's BPF task storage or run context: clear
+	 * them before any copy_process() error path can reach free_task().
+	 */
+	RCU_INIT_POINTER(tsk->bpf_storage, NULL);
+	tsk->bpf_ctx = NULL;
 #endif
 
 	if (err)
@@ -1726,6 +1730,21 @@ const struct file_operations pidfd_fops = {
 	.show_fdinfo = pidfd_show_fdinfo,
 #endif
 };
+
+/**
+ * pidfd_pid() - get a pid from a pidfd file
+ * @file: file to get the pid from
+ *
+ * Return: the struct pid referenced by @file if it is a pidfd,
+ *         ERR_PTR(-EBADF) otherwise. No reference is taken.
+ */
+struct pid *pidfd_pid(const struct file *file)
+{
+	if (file->f_op == &pidfd_fops)
+		return file->private_data;
+
+	return ERR_PTR(-EBADF);
+}
 
 static void copy_oom_score_adj(u64 clone_flags, struct task_struct *tsk)
 {

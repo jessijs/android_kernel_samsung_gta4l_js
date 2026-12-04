@@ -60,6 +60,11 @@ static inline bool mmap_read_trylock_non_owner(struct mm_struct *mm)
 	return false;
 }
 
+static inline int mmap_lock_is_contended(struct mm_struct *mm)
+{
+	return rwsem_is_contended(&mm->mmap_sem);
+}
+
 static inline void mmap_read_unlock_non_owner(struct mm_struct *mm)
 {
 	up_read_non_owner(&mm->mmap_sem);

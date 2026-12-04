@@ -161,7 +161,8 @@ static ssize_t sel_write_enforce(struct file *file, const char __user *buf,
 	new_value = !!new_value;
 
 	old_value = enforcing_enabled(state);
-	#ifdef CONFIG_SECURITY_SELINUX_ALWAYS_ENFORCE
+
+#ifdef CONFIG_SECURITY_SELINUX_ALWAYS_ENFORCE
 	// If always enforce option is set, selinux is always enforcing
 	new_value = 1;
 #elif defined(CONFIG_SECURITY_SELINUX_ALWAYS_PERMISSIVE)
