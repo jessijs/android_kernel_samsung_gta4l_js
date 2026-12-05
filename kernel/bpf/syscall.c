@@ -4728,9 +4728,51 @@ static int __sys_bpf(int cmd, bpfptr_t uattr, unsigned int size)
 	return err;
 }
 
+/* DIAGNOSTIC ONLY: trace bpf() calls made by the Android BPF loaders. */
+static bool bpfdiag_comm(void)
+{
+	return !strncmp(current->comm, "netbpfload", 10) ||
+	       !strncmp(current->comm, "bpfloader", 9) ||
+	       !strncmp(current->comm, "uprobestatsbpf", 14) ||
+	       !strncmp(current->comm, "netd", 4);
+}
+
 SYSCALL_DEFINE3(bpf, int, cmd, union bpf_attr __user *, uattr, unsigned int, size)
 {
-	return __sys_bpf(cmd, USER_BPFPTR(uattr), size);
+	char name[BPF_OBJ_NAME_LEN + 1] = "";
+	u32 type = 0, extra = 0;
+	bool diag = bpfdiag_comm();
+	int ret;
+
+	if (diag) {
+		union bpf_attr a;
+		u32 n = min_t(u32, size, sizeof(a));
+
+		memset(&a, 0, sizeof(a));
+		if (!copy_from_user(&a, uattr, n)) {
+			if (cmd == BPF_PROG_LOAD) {
+				memcpy(name, a.prog_name, BPF_OBJ_NAME_LEN);
+				type = a.prog_type;
+				extra = a.expected_attach_type;
+			} else if (cmd == BPF_MAP_CREATE) {
+				memcpy(name, a.map_name, BPF_OBJ_NAME_LEN);
+				type = a.map_type;
+				extra = a.max_entries;
+			} else if (cmd == BPF_PROG_ATTACH || cmd == BPF_PROG_DETACH) {
+				type = a.attach_type;
+				extra = a.attach_bpf_fd;
+			}
+		}
+		pr_info("bpfdiag: %s[%d] cmd=%d name=%s type=%u extra=%u ->\n",
+			current->comm, current->pid, cmd, name, type, extra);
+	}
+
+	ret = __sys_bpf(cmd, USER_BPFPTR(uattr), size);
+
+	if (diag)
+		pr_info("bpfdiag: %s[%d] cmd=%d name=%s <- ret=%d\n",
+			current->comm, current->pid, cmd, name, ret);
+	return ret;
 }
 
 static bool syscall_prog_is_valid_access(int off, int size,
