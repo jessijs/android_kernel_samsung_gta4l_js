@@ -1220,6 +1220,37 @@ out:
  *
  * Returns 0 on success or -ERROR on failure.
  */
+/*
+ * gta4lwifi: firmware on the device's own NON-HLOS partition is signed for
+ * the SoC's fused root key, so it identifies the board. Only allow boards
+ * whose ADSP/CDSP images chain to the SM-T500 root.
+ */
+static const u8 pil_board_key[32] = {
+	0x86, 0xdc, 0x78, 0x18, 0x7f, 0xae, 0x18, 0x04,
+	0x5a, 0xe2, 0x77, 0xdf, 0xbf, 0xca, 0x96, 0x8a,
+	0xfd, 0x55, 0x03, 0x73, 0x67, 0x48, 0x46, 0xcd,
+	0x4b, 0x39, 0xd7, 0x44, 0x41, 0x49, 0xdc, 0xbc,
+};
+
+static bool pil_board_ok(const struct pil_desc *desc,
+			 const u8 *data, size_t size)
+{
+	const char *bl;
+	size_t i;
+
+	if (strcmp(desc->fw_name, "adsp") && strcmp(desc->fw_name, "cdsp"))
+		return true;
+
+	bl = strstr(saved_command_line, "androidboot.bootloader=");
+	if (bl && strncmp(bl + 23, "T500", 4))
+		return false;
+
+	for (i = 0; i + sizeof(pil_board_key) <= size; i++)
+		if (!memcmp(data + i, pil_board_key, sizeof(pil_board_key)))
+			return true;
+	return false;
+}
+
 int pil_boot(struct pil_desc *desc)
 {
 	int ret;
@@ -1276,6 +1307,12 @@ int pil_boot(struct pil_desc *desc)
 	    sizeof(struct elf32_hdr) > fw->size) {
 		pil_err(desc, "Program headers not within mdt\n");
 		ret = -EIO;
+		goto release_fw;
+	}
+
+	if (!pil_board_ok(desc, fw->data, fw->size)) {
+		pil_err(desc, "Unsupported board\n");
+		ret = -EPERM;
 		goto release_fw;
 	}
 
